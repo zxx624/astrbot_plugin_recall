@@ -1,5 +1,6 @@
 import re
 from collections import defaultdict, deque
+from collections.abc import Sequence
 
 from astrbot.api import logger
 from astrbot.api.event import AstrMessageEvent, filter
@@ -9,13 +10,12 @@ DEFAULT_MAX_RECALL = 10
 DEFAULT_TRACK_SIZE = 50
 MAX_RECALL_LIMIT = 100
 MAX_TRACK_SIZE = 500
+DEFAULT_TRIGGER_WORDS = ("撤回", "recall", "删除")
 
 # 带单位的写法优先（3 条 / 3个 / 3 次），其次只认紧跟触发词、最多两位的数字。
 # 这样“撤回 2026 年那条”里的年份不会被当成要撤回 2026 条。
-_COUNT_WITH_UNIT = re.compile(r"(\d{1,3})\s*(?:条|个|次)")
-_COUNT_AFTER_TRIGGER = re.compile(
-    r"(?:撤回|删除|recall|delete|del)[^\d]{0,8}(\d{1,2})(?!\d)"
-)
+_COUNT_WITH_UNIT = re.compile(r"(?<!\d)(\d{1,3})\s*(?:条|个|次)")
+_COUNT_AFTER_TRIGGER = re.compile(r"\s*[:：]?\s*(?<!\d)(\d{1,2})(?!\d)")
 
 
 def _clamp_int(value, default, minimum=1, maximum=None):
@@ -29,15 +29,43 @@ def _clamp_int(value, default, minimum=1, maximum=None):
     return max(minimum, number)
 
 
-def parse_recall_count(text: "str | None", max_count: int = DEFAULT_MAX_RECALL) -> int:
+def parse_recall_count(
+    text: "str | None",
+    max_count: int = DEFAULT_MAX_RECALL,
+    *,
+    trigger_words: Sequence[str] = DEFAULT_TRIGGER_WORDS,
+) -> int:
     """从消息文本解析要撤回的条数，解析不出按 1 条处理。"""
     limit = _clamp_int(max_count, DEFAULT_MAX_RECALL, 1, MAX_RECALL_LIMIT)
     text = (text or "").lower()
-    for pattern in (_COUNT_WITH_UNIT, _COUNT_AFTER_TRIGGER):
-        match = pattern.search(text)
+    spans: list[tuple[int, int]] = []
+    if trigger_words:
+        triggers = "|".join(
+            re.escape(word) for word in sorted(trigger_words, key=len, reverse=True)
+        )
+        # A lookahead also sees matches starting inside another trigger.
+        for trigger in re.finditer(rf"(?=({triggers}))", text):
+            left, right = trigger.span(1)
+            if spans and left < spans[-1][1]:
+                spans[-1] = (spans[-1][0], max(spans[-1][1], right))
+            else:
+                spans.append((left, right))
+
+    # Find counts only between triggers so a digit in a trigger is never a count.
+    # Keep the original string for the digit-boundary checks across span edges.
+    start = 0
+    unitless = None
+    for stop, next_start in [*spans, (len(text), len(text))]:
+        match = _COUNT_WITH_UNIT.search(text, start, stop)
         if match:
             return _clamp_int(match.group(1), 1, 1, limit)
-    return 1
+        if start and unitless is None:
+            match = _COUNT_AFTER_TRIGGER.match(text, start)
+            if match and match.end() <= stop:
+                unitless = match.group(1)
+        start = next_start
+
+    return _clamp_int(unitless, 1, 1, limit)
 
 
 class RecallPlugin(Star):
@@ -56,7 +84,7 @@ class RecallPlugin(Star):
         self._msg_tracker: defaultdict[str, deque] = defaultdict(
             lambda: deque(maxlen=track_size)
         )
-        words = str(self.config.get("trigger_words", "撤回,recall,删除"))
+        words = str(self.config.get("trigger_words", ",".join(DEFAULT_TRIGGER_WORDS)))
         self._trigger_words = [w.strip().lower() for w in words.split(",") if w.strip()]
 
     @filter.on_astrbot_loaded()
@@ -152,7 +180,7 @@ class RecallPlugin(Star):
         return None
 
     def _requested_count(self, text: str) -> int:
-        return parse_recall_count(text, self._max_recall)
+        return parse_recall_count(text, self._max_recall, trigger_words=self._trigger_words)
 
     async def _quoted_message_is_from_bot(self, event, bot, reply) -> bool:
         self_id = str(

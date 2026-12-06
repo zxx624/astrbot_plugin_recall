@@ -117,6 +117,46 @@ class CountParsingTest(unittest.TestCase):
         self.assertEqual(parse_recall_count("撤回 3", 2), 2)
         self.assertEqual(parse_recall_count("撤回 3", 0), 1)
 
+    def test_uses_configured_triggers_for_unitless_counts(self):
+        plugin = RecallPlugin(None, {"trigger_words": " 清除 , PuRgE , cut.* "})
+        for text, count in (
+            ("清除 3", 3),
+            ("PURGE5", 5),
+            ("cut.* 4", 4),
+            ("cutXYZ 4", 1),
+            ("撤回 9，然后清除 2", 2),
+            ("清除 2026 年那条", 1),
+            ("清除 7 条", 7),
+        ):
+            with self.subTest(text=text):
+                self.assertEqual(plugin._requested_count(text), count)
+
+    def test_long_numbers_do_not_match_by_their_suffix_before_units(self):
+        self.assertEqual(parse_recall_count("撤回 2026 条", 10), 1)
+        self.assertEqual(parse_recall_count("撤回 12345 个", 10), 1)
+        self.assertEqual(parse_recall_count("撤回 2026 年发的 3 条", 10), 3)
+
+    def test_digits_in_longer_trigger_are_not_a_count_for_shorter_trigger(self):
+        plugin = RecallPlugin(None, {"trigger_words": "clear,clear7,clear8条"})
+        self.assertEqual(plugin._requested_count("clear7"), 1)
+        self.assertEqual(plugin._requested_count("clear7 3"), 3)
+        self.assertEqual(plugin._requested_count("clear clear7"), 1)
+        self.assertEqual(plugin._requested_count("clear clear8条"), 1)
+        self.assertEqual(plugin._requested_count("clear clear8条 5 个"), 5)
+
+    def test_unitless_count_must_immediately_follow_trigger(self):
+        self.assertEqual(parse_recall_count("撤回消息编号 42"), 1)
+        self.assertEqual(parse_recall_count("撤回：  3"), 3)
+
+    def test_overlapping_triggers_protect_digits_at_different_start_positions(self):
+        for words in ("clear,lear7,7条", "7条,lear7,clear"):
+            plugin = RecallPlugin(None, {"trigger_words": words})
+            with self.subTest(words=words):
+                self.assertEqual(plugin._requested_count("clear7"), 1)
+                self.assertEqual(plugin._requested_count("clear7条"), 1)
+                self.assertEqual(plugin._requested_count("clear7条 3"), 3)
+                self.assertEqual(plugin._requested_count("clear 3"), 3)
+
 
 class ConfigClampTest(unittest.TestCase):
     def test_zero_and_junk_fall_back_to_one(self):
